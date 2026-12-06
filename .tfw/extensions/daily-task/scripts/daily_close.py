@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Capture the worker's own economics snapshot for a Daily record in one command.
+"""Capture the worker's own token snapshot for a Daily record in one command.
 
 Finds the worker's own Claude Code journal by exact session ID (never the newest file), runs the
 economics helper's collect (with --predecessor after the first revision of the same source) and
 receive, and prints the revision line for the record. A failed collect is written as a received
-failure receipt; an unknown owner or an unfound own source is written as a binding gap in the
-record. Run at close, at interruption and at handover only. The work is never blocked by it.
+failure receipt; an unknown owner or an unfound or unreadable own source is written as a binding
+gap in the record. Run it wherever the Daily skill asks for a snapshot. The work is never blocked
+by it. Tokens only: money is the helper's report with the task's captured price basis.
 
 Inside a subagent CLAUDE_CODE_SESSION_ID names the parent: pass --agent-id, or capture by hand.
 
-Exit codes: 0 captured; 3 failure or binding gap written; 2 nothing could be written.
+Exit codes: 0 received and counted by the helper's reconciliation; 3 failure receipt, uncounted
+successor or binding gap; 2 stopped before a result, or the written line is missing.
 """
 
 import argparse
@@ -133,10 +135,12 @@ def resolve_claude_source(session_id, agent_id=None, config_root=None):
             raise DailyError("session_invalid: {!r} is not a session or agent ID".format(value))
     matches = find_claude_journals(session_id, agent_id, config_root)
     if not matches:
-        raise DailyError("source_not_found: no {} journal under {}".format(
-            session_id + ("/" + agent_id if agent_id else ""), claude_root(config_root) / "projects"))
+        raise DailyError("source_not_found: no {} journal under the Claude Code projects folder".format(
+            session_id + ("/" + agent_id if agent_id else "")))
     if len(matches) > 1:
-        raise DailyError("source_ambiguous: " + ", ".join(str(m) for m in matches))
+        raise DailyError("source_ambiguous: {} journals in project folders {}".format(
+            len(matches), ", ".join(m.relative_to(claude_root(config_root) / "projects").parts[0]
+                                    for m in matches)))
     source_id = session_id + ("/" + agent_id if agent_id else "")
     return matches[0], source_id
 
@@ -171,8 +175,25 @@ def received_files(helper, task_root):
     return [helper.validate_file(path) for path in sorted(folder.glob("*.jsonl"))]
 
 
+def counted(helper, task_root):
+    """sha256 of the received files the helper's reconciliation counts, and its diagnostics."""
+    result = helper.reconcile(sorted((Path(task_root) / "economics" / "roles").glob("*.jsonl")))
+    return {f["sha256"] for f in result["files"]} - result["excluded"], result["diagnostics"]
+
+
 def is_failure(item):
     return any(row["kind"] == "failure" for row in item["rows"])
+
+
+def source_problem(source):
+    """None when the source is a readable file, otherwise the reason."""
+    try:
+        with open(source, "rb"):
+            return None
+    except FileNotFoundError:
+        return "source_not_found", "no source file " + Path(source).name
+    except OSError as exc:
+        return "source_unreadable", "{}: {}".format(Path(source).name, exc.strerror or exc)
 
 
 def run_helper(*argv):
@@ -200,19 +221,18 @@ def token_text(tokens):
     return "{} tokens — {}".format(number(tokens["total"]), ", ".join(parts))
 
 
-def covers(revision):
-    if revision == 1:
-        return "Revision 1"
-    if revision == 2:
-        return "Revision 2 (covers revision 1, do not add)"
-    return "Revision {} (covers revisions 1–{}, do not add)".format(revision, revision - 1)
+def covers(manifest):
+    """Only a reconciled successor names what it covers; the caller counts it only then."""
+    if manifest["predecessor_sha256"] is None:
+        return "Revision {}".format(manifest["revision"])
+    return "Revision {} (covers `{}`, do not add)".format(manifest["revision"], manifest["predecessor_sha256"])
 
 
 def revision_line(item, label=None):
     m = item["manifest"]
     cutoff = m["cutoff"][:19] + "Z" if m["cutoff"].endswith("+00:00") else m["cutoff"]
     head = "{}{}: lines `[{}, {})`, `--complete`, cutoff {}, sha256 `{}`".format(
-        covers(m["revision"]), ", " + label if label else "", m["range_start"], m["range_end"],
+        covers(m), ", " + label if label else "", m["range_start"], m["range_end"],
         cutoff, item["sha256"])
     per_model = {}
     for row in item["rows"]:
@@ -225,14 +245,15 @@ def revision_line(item, label=None):
     return head + "; " + "; ".join(models) + "."
 
 
-def failure_line(item, last_good):
+def failure_line(item, last_good, reason=None):
     m = item["manifest"]
-    row = item["rows"][0]
     good = "last good revision {} `{}`".format(last_good["manifest"]["revision"], last_good["sha256"]) \
         if last_good else "no earlier good revision"
-    return ("Revision {} failed, unmeasured: attempted lines `[{}, {})`, code `{}`: {}; receipt sha256 `{}`; "
-            "{}.").format(m["revision"], m["range_start"], m["range_end"], row["code"], row["detail"],
-                         item["sha256"], good)
+    if reason is None:
+        row = item["rows"][0]
+        reason = "failed, unmeasured: attempted lines `[{}, {})`, code `{}`: {}".format(
+            m["range_start"], m["range_end"], row["code"], row["detail"])
+    return "Revision {} {}; sha256 `{}`; {}.".format(m["revision"], reason, item["sha256"], good)
 
 
 def record_gap(record, fields, unit, code, detail, known, unavailable, last_good):
@@ -260,7 +281,6 @@ def main(argv=None):
                    help="first line of this record's work in the source: 0 when the session began with it")
     p.add_argument("--write", action="store_true", help="insert the line into the record before the binding block")
     p.add_argument("--state", choices=STATES, help="set result_state to what the record already holds")
-    p.add_argument("--report", action="store_true", help="also print the helper's report for the summary")
     p.add_argument("--config-root", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
     utf8_stdout()
@@ -274,8 +294,8 @@ def main(argv=None):
     except (DailyError, ValueError, OSError) as exc:
         print("daily_close: " + str(exc), file=sys.stderr)
         return 2
-    if args.source and not args.source_id:
-        print("daily_close: --source needs --source-id", file=sys.stderr)
+    if args.source and not (args.source_id and args.unit):
+        print("daily_close: --source needs --source-id and --unit", file=sys.stderr)
         return 2
     start = args.start
     if args.source:
@@ -287,30 +307,45 @@ def main(argv=None):
         except DailyError as exc:
             source = None
             code, _, detail = str(exc).partition(": ")
+    if source is not None:
+        problem = source_problem(source)
+        if problem:
+            source = None
+            code, detail = problem
     unit = args.unit or "claude-code:" + (source_id or "unknown")
+    others = sorted({i["manifest"]["unit"] for i in received
+                     if i["manifest"]["source_id"] == source_id and i["manifest"]["unit"] != unit})
+    if source is not None and others:
+        print("daily_close: source {} was received under unit {}; pass that --unit".format(
+            source_id, ", ".join(others)), file=sys.stderr)
+        return 2
     mine = [i for i in received if i["manifest"]["source_id"] == source_id and i["manifest"]["unit"] == unit]
-    good = [i for i in received if not is_failure(i)]
-    last_good = max([i for i in good if i in mine] or good,
-                    key=lambda i: i["manifest"]["captured_at"], default=None)
+    try:
+        active, _ = counted(helper, root)
+    except (ValueError, OSError) as exc:
+        print("daily_close: " + str(exc), file=sys.stderr)
+        return 2
+    last_good = max((i for i in mine if i["sha256"] in active),
+                    key=lambda i: i["manifest"]["revision"], default=None)
     status = 3
     if source is None:
         line = record_gap(record, fields, unit, code, detail,
-                          {"provider": args.provider, "session_id": args.session_id},
+                          {"provider": args.provider, "source_id": source_id or None},
                           {"source": detail}, last_good)
     elif fields.get("owner") is None:
         line = record_gap(record, fields, unit, "owner_unknown", "owner ID not in the binding block",
                           {"provider": args.provider, "source_id": source_id}, {"owner": "not supplied"},
                           last_good)
     else:
-        version = args.source_version or (journal_version(source, args.session_id)
-                                          if args.provider == CLAUDE_PROVIDER else None)
-        if not version:
-            print("daily_close: source version unknown; pass --source-version", file=sys.stderr)
-            return 2
         try:
             lines = len(complete_lines(source))
+            version = args.source_version or (journal_version(source, source_id.partition("/")[0])
+                                              if args.provider == CLAUDE_PROVIDER else None)
         except OSError:
-            lines = None
+            lines, version = None, args.source_version
+        if lines is not None and not version:
+            print("daily_close: source version unknown; pass --source-version", file=sys.stderr)
+            return 2
         if lines is None or lines <= start:
             reason = "source unreadable" if lines is None else \
                 "source has {} complete lines, not more than start line {}".format(lines, start)
@@ -318,13 +353,23 @@ def main(argv=None):
                               {"provider": args.provider, "source_id": source_id, "range_start": start},
                               {"range_end": reason}, last_good)
         else:
-            result = capture(args, record, fields, source, source_id, unit, version, start, lines, mine)
+            result = capture(args, record, fields, source, source_id, unit, version, start, lines, mine,
+                             last_good)
             if result is None:
                 return 2
             item, failed = result
-            item = helper.validate_file(item)
+            try:
+                item = helper.validate_file(item)
+            except (ValueError, OSError) as exc:
+                print("daily_close: received file failed validation: " + str(exc), file=sys.stderr)
+                return 2
+            active, diagnostics = counted(helper, root)
             if failed:
                 line = failure_line(item, last_good)
+            elif item["sha256"] not in active:
+                why = [d for d in diagnostics if item["sha256"] in d or "overlapping" in d]
+                line = failure_line(item, last_good, "received but not counted ({})".format(
+                    "; ".join(why) or "excluded by reconciliation"))
             else:
                 status = 0
                 label = None if source_id == args.session_id or args.source else "source `{}`".format(source_id)
@@ -334,19 +379,16 @@ def main(argv=None):
         write_binding(record, fields)
     if args.write:
         insert_before_binding(record, line)
+        if line not in read_text(record):
+            print("daily_close: line not found in the record after writing", file=sys.stderr)
+            return 2
     print(line)
-    if args.report:
-        code_, stdout, stderr = run_helper("report", "--task-root", str(root), "--record", str(record),
-                                           "--project", fields["project"])
-        print(stdout if code_ == 0 else "report failed: " + stderr)
     return status
 
 
-def capture(args, record, fields, source, source_id, unit, version, start, lines, mine):
+def capture(args, record, fields, source, source_id, unit, version, start, lines, mine, predecessor):
     """Collect (or write a failure receipt) and receive. Returns (received path, failed) or None."""
     revision = max((i["manifest"]["revision"] for i in mine), default=0) + 1
-    predecessor = max((i for i in mine if not is_failure(i)),
-                      key=lambda i: i["manifest"]["revision"], default=None)
     work = Path(tempfile.gettempdir()) / "tfw" / fields["id"]
     work.mkdir(parents=True, exist_ok=True)
     out = work / "{}-r{}.jsonl".format(hashlib.sha256(unit.encode()).hexdigest()[:12], revision)
@@ -354,12 +396,14 @@ def capture(args, record, fields, source, source_id, unit, version, start, lines
         common = ["--provider", args.provider, "--source", str(source), "--source-id", source_id,
                   "--source-version", version, "--project", fields["project"], "--task", fields["id"],
                   "--owner", fields["owner"], "--role", "daily", "--unit", unit,
-                  "--timezone", fields["created"][-6:] if fields["created"][-6] in "+-" else "Z",
+                  "--timezone", fields["created"][-6:] if re.search(r"[+-]\d\d:\d\d$", fields["created"]) else "Z",
                   "--start", str(start), "--revision", str(revision), "--out", str(out)]
         code_, _, stderr = run_helper("collect", *common, "--complete",
                                       *(["--predecessor", predecessor["path"]] if predecessor else []))
         failed = code_ != 0
         if failed:
+            if out.exists():
+                out.unlink()
             code_, _, stderr2 = run_helper("failure", *common, "--end", str(lines), "--code", "collect_failed",
                                            "--detail", (stderr.splitlines() or ["collect failed"])[-1])
             if code_ != 0:

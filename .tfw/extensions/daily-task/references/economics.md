@@ -22,18 +22,21 @@ nothing and record a binding gap (§4). `result_state` follows the record: prepa
 
 ## 2. Capture, receive, report
 
-Claude Code, one command: finds the journal by session ID, picks the revision and predecessor,
-collects, receives and prints the §3 line; `--write` adds it to the record, `--report` prints the
-report for the summary. `--start <line>` serves a session that began before this request;
-`--agent-id <id>` selects a
-subagent's own journal, and a subagent without its agent ID captures by hand.
+Claude Code, optional one command for each snapshot: finds the journal by session ID, picks the
+revision and predecessor, collects, receives and prints the §3 line; `--write` adds it to the
+record. `--start <line>` serves a session that began before this request; `--agent-id <id>`
+selects a subagent's own journal, and a subagent without its agent ID captures by hand. It
+counts tokens only; money stays with §5.
 
 ```
-python .tfw/extensions/daily-task/scripts/daily_close.py --record <record file> --write --report
+python .tfw/extensions/daily-task/scripts/daily_close.py --record <record file> --write
 ```
 
-Exit 0: captured. Exit 3: failure receipt or binding gap written (§4). Exit 2: nothing written;
-use the commands below. By hand, and for Codex or other sources:
+Every received file, counted or not, stays in `economics/roles`; a binding gap and `--state`
+update the binding block even without `--write`. Exit 0: received and counted by the helper's
+reconciliation. Exit 3: failure receipt, uncounted successor or binding gap (§4). Exit 2: stopped
+before a result, or the written line is missing; use the commands below. By hand, and for Codex or
+other sources:
 
 ```
 python .tfw/economics/tfw_economics.py collect --provider claude.code-jsonl \
