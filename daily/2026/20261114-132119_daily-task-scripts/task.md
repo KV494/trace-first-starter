@@ -137,6 +137,11 @@ API по базе `economics/quotes/0b48a94f….json` (`current_revaluation`, ц
 перенести `daily-task-scripts` на `daily-task-scripts-rework` и `git push --force-with-lease origin
 daily-task-scripts`, затем ответ автору в PR #7.
 
+2026-12-06, по «да push» заказчика: `daily-task-scripts` отправлена принудительно (`d13db6f6` →
+`7affc9c8`); заказчик опубликовал ответ автору:
+https://github.com/saubakirov/trace-first-starter/pull/7#issuecomment-7451408070. Дальше — решение
+автора: принять, попросить правки (в т. ч. постоянный тест) или закрыть PR.
+
 ## 6. Доработка по ревью автора — 2026-12-06
 
 Источник: комментарий `saubakirov` в PR #7 от 2026-11-16 (ревью `d13db6f6` против влитого #6
